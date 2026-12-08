@@ -1,0 +1,11 @@
+Date run        : 2026-12-08 19:04
+Operating system: Windows 11 (AMD64)
+Processor       : Intel64 Family 6 Model 186 Stepping 2, GenuineIntel
+CPU cores       : 16
+RAM             : 15.7 GB
+Python          : 3.13.5
+numpy           : 2.1.3
+pandas          : 2.2.3
+scikit-learn    : 1.6.1
+matplotlib      : 3.10.0
+Random seed     : 42
