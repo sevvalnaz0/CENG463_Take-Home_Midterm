@@ -1,0 +1,6 @@
+,train macro-F1,val macro-F1,val SD,val accuracy
+Decision tree,0.987,0.758,0.032,0.77
+Random forest,0.987,0.795,0.028,0.809
+AdaBoost,0.812,0.802,0.024,0.812
+Gradient boosting,0.913,0.807,0.029,0.822
+LogReg (Q2 ref.),0.823,0.806,0.03,0.817

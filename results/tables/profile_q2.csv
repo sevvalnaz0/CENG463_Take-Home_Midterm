@@ -1,0 +1,5 @@
+sex,true,n,first_class,second_class,third_class,adult_men,deck_missing,median_p_survive,median_fare
+female,0,42,2,5,35,0,38,0.68,10.48
+female,1,8,0,1,7,0,8,0.36,18.31
+male,0,19,17,1,1,18,3,0.58,51.86
+male,1,61,21,6,34,58,42,0.13,18.79

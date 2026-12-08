@@ -1,0 +1,5 @@
+,random,stratified
+80/20 hold-out (n=891),2.722,0.164
+5-fold CV folds (train),2.823,0.251
+10-fold CV folds (train),4.313,0.439
+"Small study n=100, 80/20",7.06,0.0

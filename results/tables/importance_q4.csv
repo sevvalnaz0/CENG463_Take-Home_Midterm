@@ -1,0 +1,11 @@
+,Random forest,Random forest,Gradient boosting,Gradient boosting
+,built-in,permutation,built-in,permutation
+who,0.199,0.082,0.452,0.132
+sex,0.178,0.048,0.01,0.014
+fare,0.169,0.015,0.199,0.038
+age,0.151,0.02,0.096,0.068
+ticket_class,0.091,0.046,0.119,0.064
+deck,0.083,0.001,0.071,0.016
+siblings_spouses,0.047,0.015,0.022,0.014
+embarked,0.045,0.016,0.017,0.013
+parents_children,0.037,-0.002,0.014,0.004

@@ -1,0 +1,6 @@
+,test macro-F1,95% CI (bootstrap),test accuracy,recall died,recall survived,ROC-AUC,CV macro-F1 (from a),selected
+LogReg,0.793,0.727 – 0.854,0.81,0.891,0.681,0.859,0.808,◀ selected
+Naive Bayes,0.731,0.664 – 0.793,0.737,0.727,0.754,0.828,0.79,
+Decision tree,0.813,0.751 – 0.870,0.827,0.891,0.725,0.852,0.807,
+Random forest,0.797,0.735 – 0.858,0.816,0.909,0.667,0.856,0.808,
+AdaBoost,0.791,0.729 – 0.850,0.799,0.809,0.783,0.843,0.809,

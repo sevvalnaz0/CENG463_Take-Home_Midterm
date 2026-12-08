@@ -1,0 +1,9 @@
+,,mean |dev| (pp),95th pct (pp),max (pp),P(|dev| > 2pp),P(|dev| > 5pp)
+80/20 hold-out (n=891),random,2.722,6.54,10.451,0.568,0.136
+80/20 hold-out (n=891),stratified,0.164,0.164,0.164,0.0,0.0
+5-fold CV folds (train),random,2.823,7.112,14.566,0.546,0.162
+5-fold CV folds (train),stratified,0.251,0.39,0.39,0.0,0.0
+10-fold CV folds (train),random,4.313,10.268,19.404,0.699,0.36
+10-fold CV folds (train),stratified,0.439,1.094,1.094,0.0,0.0
+"Small study n=100, 80/20",random,7.06,20.0,25.0,0.758,0.606
+"Small study n=100, 80/20",stratified,0.0,0.0,0.0,0.0,0.0

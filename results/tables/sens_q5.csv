@@ -1,0 +1,18 @@
+,criterion,change,winner,margin over 2nd
+0,performance,removed,LogReg,0.01047892152827945
+1,performance,doubled,LogReg,0.006847991066611936
+2,robustness,removed,Decision tree,0.03121451903069472
+3,robustness,doubled,LogReg,0.034341040567455905
+4,stability,removed,LogReg,0.004304448456834864
+5,stability,doubled,LogReg,0.011239663495672625
+6,interpretability,removed,LogReg,0.04484566673905377
+7,interpretability,doubled,Decision tree,0.019027115888525348
+8,training cost,removed,LogReg,0.0085461228717848
+9,training cost,doubled,LogReg,0.007732206407805364
+10,inference cost,removed,LogReg,0.008546122871784911
+11,inference cost,doubled,LogReg,0.007732206407805364
+12,simplicity,removed,LogReg,0.00955154909199507
+13,simplicity,doubled,LogReg,0.007059840633213632
+14,performance only,scenario,AdaBoost,0.0034945278459008744
+15,equal weights,scenario,LogReg,0.0015017423517424966
+16,performance + robustness only,scenario,Naive Bayes,0.008219336593663362

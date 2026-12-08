@@ -1,0 +1,7 @@
+,check,result
+0,rows × columns,891 × 15
+1,class balance,549 died / 342 survived (38.4%)
+2,exact duplicate rows,"107: distinct people with identical attributes → kept, flagged"
+3,columns dropped before splitting,"alive (leakage); class, embark_town, adult_male, alone (redundant)"
+4,group IDs (family / ticket),not available → group leakage cannot be fully controlled
+5,representativeness,"891 of 1,309 passengers in titanic3 (Kaggle training subset); about 2,224 people were aboard incl. crew"
