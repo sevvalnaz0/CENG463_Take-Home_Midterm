@@ -1,0 +1,798 @@
+\documentclass[11pt,a4paper]{article}
+
+\usepackage[utf8]{inputenc}
+\usepackage[T1]{fontenc}
+\usepackage{lmodern}
+\usepackage[margin=2.4cm]{geometry}
+\usepackage{graphicx}
+\usepackage{booktabs}
+\usepackage{float}
+\usepackage[font=small,labelfont=bf]{caption}
+\usepackage{amsmath}
+\usepackage{enumitem}
+\usepackage{xcolor}
+\usepackage{tabularx}
+\usepackage[hidelinks]{hyperref}
+\usepackage{listings}
+
+\graphicspath{{figures/}}
+\setlist{itemsep=2pt,topsep=4pt}
+\lstset{basicstyle=\ttfamily\small,breaklines=true,columns=fullflexible,frame=single}
+\newcommand{\code}[1]{\texttt{#1}}
+
+\title{\textbf{CENG 463 Take-Home Midterm}\\[4pt]
+\large Trustworthy Machine Learning on Titanic Survival and Auto MPG Fuel Efficiency}
+\author{Şevval Naz Sönmez \quad \texttt{310201047}}
+\date{December 2026}
+
+\begin{document}
+\maketitle
+
+\begin{abstract}
+This report studies how the data pipeline and the evaluation protocol determine whether a machine-learning result can be trusted. Using the Titanic passenger data (binary classification) and the Auto MPG data (regression), we audit the data, build leakage-safe preprocessing pipelines, compare linear, probabilistic, nearest-neighbour, tree and ensemble models under one validation protocol, analyse errors, robustness and uncertainty, and make a multi-criteria final model choice that is evaluated once on a held-out test set. The main findings are that most well-tuned Titanic classifiers perform almost identically (macro-F1 0.805--0.813 in cross-validation), that target leakage, hidden family groups and small evaluation sets threaten the validity of such results, and that the final choice should rest on robustness and interpretability rather than on differences in the headline metric. The selected model, logistic regression, reached a test macro-F1 of 0.793 (95\% CI 0.727--0.854).
+\end{abstract}
+
+\tableofcontents
+\newpage
+
+% =====================================================================
+\section{Introduction, research questions, and datasets}
+% =====================================================================
+
+A model score is only meaningful if the data were audited, the preprocessing did not leak information from evaluation data into training, and the evaluation protocol was fixed before the results were seen. This project follows that principle across five questions:
+
+\begin{enumerate}[label=\textbf{RQ\arabic*.}]
+  \item How do data auditing, partitioning and leakage-safe preprocessing affect the trustworthiness of a result? (Question 1)
+  \item How do fundamental classifiers compare, and how do representation, assumptions, class imbalance and decision thresholds influence their errors? (Question 2)
+  \item How do model complexity and regularization affect the prediction of a continuous outcome? (Question 3)
+  \item What is the trade-off between interpretability and predictive power for single trees and tree ensembles? (Question 4)
+  \item How can a defensible final model be chosen using more than a single headline metric? (Question 5)
+\end{enumerate}
+
+\begin{table}[H]
+\centering
+\caption{Datasets used in this study.}
+\label{tab:datasets}
+\begin{tabularx}{\textwidth}{lXX}
+\toprule
+ & \textbf{Titanic} (Questions 1, 2, 4, 5) & \textbf{Auto MPG} (Question 3) \\
+\midrule
+Task & Binary classification & Regression \\
+Unit & One passenger of the RMS Titanic (1912) & One car model (1970--1982) \\
+Target & \code{survived} (0 = died, 1 = survived) & \code{mpg}, miles per gallon \\
+Size & 891 rows, 15 columns & 398 rows, 9 columns \\
+Target distribution & 549 died, 342 survived (38.4\% positive) & 9.0--46.6 mpg, mean 23.5, skew 0.46 \\
+Features used & 9: age, fare, siblings\_spouses, parents\_children, sex, ticket\_class, embarked, who, deck & 7: cylinders, displacement, horsepower, weight, acceleration, model\_year, origin \\
+Source & Seaborn copy of the Kaggle training set, derived from \code{titanic3} (Encyclopedia Titanica) & Seaborn copy of the UCI Auto MPG data \\
+\bottomrule
+\end{tabularx}
+\end{table}
+
+\paragraph{Titanic.} The data are real historical passenger records. They come from the \code{titanic3} dataset compiled by Thomas Cason from \emph{Encyclopedia Titanica} and distributed by Vanderbilt University's Department of Biostatistics (1,309 passengers). The 891-row version is the training set of the Kaggle competition ``Titanic: Machine Learning from Disaster''. The seaborn library adds several \emph{derived} columns (\code{class}, \code{who}, \code{adult\_male}, \code{deck}, \code{embark\_town}, \code{alive}, \code{alone}) that are computed from the original ones. Three abbreviated columns were renamed: \code{pclass} $\rightarrow$ \code{ticket\_class}, \code{sibsp} $\rightarrow$ \code{siblings\_spouses}, \code{parch} $\rightarrow$ \code{parents\_children}.
+
+\paragraph{Auto MPG.} The data describe 398 car models with engine and body characteristics. The car name is an identifier and is not used as a feature.
+
+
+\section{Data audit, preprocessing, and leakage controls}
+
+
+\subsection{Titanic audit}
+
+\begin{itemize}
+  \item \textbf{Class distribution.} 549 passengers died and 342 survived (61.6\% / 38.4\%). Always predicting ``died'' already gives 61.6\% accuracy, which is the baseline every model must beat.
+  \item \textbf{Missing values.} \code{age} is missing for 177 passengers (19.9\%), \code{deck} for 688 (77.2\%) and \code{embarked} for 2. Missingness is \emph{not} random: passengers with unknown age survived less often (29\% vs.\ 41\%), and deck is missing for 98\% of third-class but only 19\% of first-class passengers (survival 30\% vs.\ 67\%). Missingness itself therefore carries information.
+  \item \textbf{Duplicates.} 107 rows are exact copies of another row. Because names and ticket numbers are not in this version, they are almost certainly different people with identical recorded attributes and were kept, but flagged as a risk (Section~\ref{sec:uncertainty}).
+  \item \textbf{Anomalous values.} 15 passengers paid a fare of 0; fares reach \pounds 512 (skew 4.79); 7 infants have fractional ages below 1; 18 ages end in \code{.5}, which marks an estimated age in the original records.
+\end{itemize}
+
+Suspected redundant columns were verified row by row before removal (Table~\ref{tab:titanic-problem}); all five were exact copies or deterministic functions of other columns.
+
+\begin{table}[H]
+\centering
+\caption{Problematic Titanic predictors and how they were handled.}
+\label{tab:titanic-problem}
+\begin{tabularx}{\textwidth}{lXl}
+\toprule
+Column & Problem & Action \\
+\midrule
+\code{alive} & identical to \code{survived} (the target written as yes/no): target leakage & dropped \\
+\code{class}, \code{embark\_town} & text copies of \code{ticket\_class} and \code{embarked} & dropped \\
+\code{adult\_male} & equal to \code{who == "man"} & dropped \\
+\code{alone} & equal to \code{siblings\_spouses + parents\_children == 0} & dropped \\
+\code{who} & derived from age and sex (child = age $<$ 16); no new information, but encodes the ``women and children first'' threshold & kept \\
+\code{fare} & price per \emph{ticket}; families shared tickets, so identical fares mark hidden family groups & kept, flagged \\
+\bottomrule
+\end{tabularx}
+\end{table}
+
+\subsection{Auto MPG audit}
+
+\begin{itemize}
+  \item \textbf{Missing data.} Only \code{horsepower} has missing values (6 cars), spread over different years and brands; there are no duplicate rows.
+  \item \textbf{Target distribution.} mpg ranges from 9.0 to 46.6 (mean 23.5, median 23.0, skew 0.46), slightly right-skewed: a few very economical cars form a long tail (Figure~\ref{fig:q3-target}).
+  \item \textbf{High correlation.} Six predictor pairs have $|r| \ge 0.8$; the highest is cylinders--displacement ($r = 0.95$), followed by displacement--weight (0.93). Bigger engines have more cylinders and power and sit in heavier cars, so these four predictors carry almost the same information.
+  \item \textbf{Outliers.} Horsepower has the most values outside $1.5 \times$ IQR (10 cars, 208--230 hp), all large American cars from the early 1970s such as the Pontiac Grand Prix. They are real values and were kept.
+  \item \textbf{Car name.} 305 distinct names for 398 rows: almost a unique identifier, so it is not used as a feature, only to inspect residuals.
+\end{itemize}
+
+\begin{figure}[H]
+\centering
+\includegraphics[width=0.85\textwidth]{q3_target.png}
+\caption{Distribution of the Auto MPG target.}
+\label{fig:q3-target}
+\end{figure}
+
+\subsection{Leakage-safe preprocessing}
+
+Every step that learns something from data (medians, means and standard deviations, category lists, bin edges) is placed inside a scikit-learn \code{Pipeline}, so it is fitted only on the training folds of each cross-validation split and then applied to the validation fold and, at the end, to the test set. Decisions based only on the \emph{meaning} of a column (dropping \code{alive} and the redundant copies) were made before splitting. Three representations were used:
+
+\begin{table}[H]
+\centering
+\caption{Preprocessing representations. All fitted steps are inside the pipeline.}
+\label{tab:preprocessing}
+\begin{tabularx}{\textwidth}{lXX}
+\toprule
+Representation & Numeric variables & Categorical variables \\
+\midrule
+Linear (LogReg, k-NN, OLS, Ridge, Lasso) & median imputation + missing-indicator for age; \code{StandardScaler} & missing $\rightarrow$ \code{"missing"}; one-hot; unseen or rare (fewer than 5) categories go to an ``infrequent'' column \\
+Binary (Bernoulli Naive Bayes) & median imputation; age and fare cut into quantile bins and one-hot encoded; age-missing flag & one-hot as above, including the two small counts \\
+Tree (trees and ensembles) & median imputation + missing-indicator; no scaling & one-hot as above (Q4--Q5) or ordinal with native categorical splits (Q1) \\
+\bottomrule
+\end{tabularx}
+\end{table}
+
+The pipelines handle categories never seen in training: a passenger with \code{deck = "H"} and \code{embarked = "X"} (neither exists) received a prediction (0.096) instead of an error. There are no text variables, so no tokenization or vectorization was needed; if passenger names were used, a vectorizer would be fitted inside the pipeline on training rows only. For the regression task, the 80/20 split was stratified on mpg quintiles so that low-, medium- and high-mpg cars appear in both sets.
+
+\subsection{Controlled leakage demonstration}
+
+To show how leakage inflates results, the valid logistic-regression pipeline was compared with a deliberately \textbf{INVALID} procedure that differs only in including the column \code{alive}. Both use the same model, CV splits and seed; the invalid procedure was used only for this demonstration.
+
+\begin{table}[H]
+\centering
+\caption{Controlled leakage demonstration (repeated stratified 5-fold CV, mean $\pm$ SD).}
+\label{tab:leakage}
+\begin{tabular}{lccc}
+\toprule
+Procedure & ROC-AUC & PR-AUC & Accuracy \\
+\midrule
+VALID (without \code{alive}) & $0.863 \pm 0.032$ & $0.842 \pm 0.041$ & $0.820 \pm 0.036$ \\
+\textbf{INVALID} (with \code{alive}) & $1.000 \pm 0.000$ & $1.000 \pm 0.000$ & $1.000 \pm 0.000$ \\
+\bottomrule
+\end{tabular}
+\end{table}
+
+The perfect score is not real: \code{alive} is only known after the outcome, so it would not exist at prediction time. The cross-validation itself was done correctly; the problem is the feature, not the procedure. A held-out test set would not reveal this either, because it contains the same column. Only the question ``would I know this value before making the prediction?'' catches this kind of leakage.
+
+% =====================================================================
+\section{Methods and experimental design}
+% =====================================================================
+
+Figure~\ref{fig:protocol} summarises the protocol shared by all Titanic experiments: column-level cleaning, a stratified 80/20 split, all fitting and model selection inside cross-validation on the training set, and a single final evaluation on the locked test set.
+
+\begin{figure}[H]
+\centering
+\includegraphics[width=0.95\textwidth]{q1_protocol.png}
+\caption{Experimental protocol. Test results never feed back into modelling choices.}
+\label{fig:protocol}
+\end{figure}
+
+\begin{description}[style=nextline]
+  \item[Question 1 (pipeline and protocol).] Data audit; stratified vs.\ random partitioning, compared by class-proportion deviation over 500 repetitions in four scenarios; leakage-safe pipelines for logistic regression and histogram gradient boosting; the controlled leakage demonstration; failure-mode evidence (proxy family groups, duplicate rows, test-set uncertainty).
+  \item[Question 2 (classifiers).] Dummy (majority class), logistic regression, Bernoulli Naive Bayes and k-NN, each with two tuned hyperparameters; macro-F1, accuracy, per-class precision/recall/F1, confusion matrices, ROC-AUC and PR-AUC on out-of-fold (OOF) predictions; a controlled class-weight intervention; error analysis of OOF mistakes.
+  \item[Question 3 (regression).] Dummy, OLS, Ridge, Lasso, decision tree and random forest regressors; complexity curves over polynomial degree and tree depth; cross-validated tuning of the Ridge and Lasso penalty; MAE, RMSE and $R^2$; residual analysis.
+  \item[Question 4 (trees and ensembles).] Decision tree, random forest, AdaBoost and gradient boosting with logistic regression as reference; split criteria and complexity controls; forest size, depth and feature subsampling including a tree-correlation experiment; boosting curves over estimators and learning rate; time and feature-importance comparison.
+  \item[Question 5 (final choice).] Five frozen candidates; CV mean and variation; a robustness study with missing values at prediction time; a paired bootstrap confidence interval; a weighted multi-criteria table with sensitivity analysis; one final test evaluation.
+\end{description}
+
+% =====================================================================
+\section{Validation scheme, tuning grids, random seeds, and computing environment}
+% =====================================================================
+
+\begin{table}[H]
+\centering
+\caption{Validation schemes. Within each question, every candidate uses the same CV object.}
+\label{tab:validation}
+\begin{tabularx}{\textwidth}{lX}
+\toprule
+Question & Scheme \\
+\midrule
+All Titanic & Stratified 80/20 train/test split (712 / 179 passengers), seed 42 \\
+Q1, Q2, Q5 & Repeated stratified 5-fold CV, 5 repeats (25 folds) \\
+Q4 & Repeated stratified 5-fold CV, 3 repeats (15 folds) \\
+Q2, Q5 OOF & Stratified 5-fold CV (one prediction per training passenger) \\
+Q3 & 80/20 split stratified on mpg quintiles (318 / 80 cars); repeated 5-fold CV, 3 repeats; OOF with 5-fold CV \\
+\bottomrule
+\end{tabularx}
+\end{table}
+
+\begin{table}[H]
+\centering
+\caption{Hyperparameter grids. Selected values are in bold.}
+\label{tab:grids}
+\begin{tabularx}{\textwidth}{lX}
+\toprule
+Model & Grid \\
+\midrule
+Logistic regression (Q2) & $C \in \{0.01, 0.1, \mathbf{1}, 10\}$; class\_weight $\in \{\textbf{None}, \text{balanced}\}$ \\
+Bernoulli NB (Q2) & $\alpha \in \{0.1, 0.5, 1, \mathbf{2}, 5\}$; bins for age/fare $\in \{\mathbf{3}, 5, 8\}$ \\
+k-NN (Q2) & $k \in \{3, \mathbf{5}, 9, 15, 25, 35\}$; weights $\in \{\textbf{uniform}, \text{distance}\}$ \\
+Polynomial OLS (Q3) & degree $\in \{1, \mathbf{2}, 3, 4\}$ \\
+Decision tree regressor (Q3) & max\_depth $\in \{1, \dots, 15\}$ (best \textbf{3}) \\
+Ridge / Lasso (Q3) & $\alpha \in$ 25 log-spaced values from $10^{-3}$ to $10^{3}$ (Ridge \textbf{3.16}, Lasso \textbf{0.1}) \\
+Decision tree (Q4) & criterion $\in \{\text{gini}, \textbf{entropy}, \text{log\_loss}\}$; max\_depth $\in \{2, \mathbf{3}, 4, 5, 6, 8, \text{None}\}$; min\_samples\_leaf $\in \{1, 5, \mathbf{10}, 20\}$; ccp\_alpha $\in \{0, 0.002, \mathbf{0.005}, 0.01\}$ \\
+Random forest (Q4) & n\_estimators $\in \{1, \dots, 300\}$; max\_depth $\in \{1, \dots, 15, \text{None}\}$ (\textbf{10}); max\_features $\in \{1, 2, 3, 5, 8, 12, \text{None}\}$ \\
+AdaBoost (Q4) & learning rate $\in \{0.01, 0.1, 0.5, \mathbf{1.0}\}$; estimators 1--500 (\textbf{200}) \\
+Gradient boosting (Q4) & learning rate $\in \{\mathbf{0.01}, 0.1, 0.5, 1.0\}$; estimators 1--500 (\textbf{500}); depth 3 \\
+\bottomrule
+\end{tabularx}
+\end{table}
+
+All tuning used macro-F1 (classification) or RMSE (regression) as the selection criterion. Every random step (splits, CV shuffles, bootstrap, forests, corruption masks) uses the seed 42 (\code{SEED}, \code{SEED\_Q3}, \code{SEED\_Q4}, \code{SEED\_Q5}). All experiments ran on a Windows 11 laptop with an Intel Core i7-13620H processor (16 logical cores) and 16 GB RAM, using Python 3.13.5 with scikit-learn 1.6.1, pandas 2.2.3, NumPy 2.1.3 and Matplotlib 3.10.0, without a GPU; the complete notebook runs in about six minutes. The full summary is saved in \code{results/environment.txt}.
+
+% =====================================================================
+\section{Results}
+% =====================================================================
+
+\subsection{Partitioning: stratified vs.\ random sampling (Q1)}
+
+The deviation of the survival rate in a partition from the overall 38.4\% was measured over 500 repetitions (Table~\ref{tab:strat}, Figure~\ref{fig:strat}).
+
+\begin{table}[H]
+\centering
+\caption{Mean absolute class-proportion deviation in percentage points (pp).}
+\label{tab:strat}
+\begin{tabular}{lrrrr}
+\toprule
+Scenario & Partition size & Random & Random (max) & Stratified \\
+\midrule
+80/20 hold-out & 179 & 2.72 & 10.45 & 0.16 \\
+5-fold CV folds & $\approx$142 & 2.82 & 14.57 & 0.25 \\
+10-fold CV folds & $\approx$71 & 4.31 & 19.40 & 0.44 \\
+Small study ($n = 100$) & 20 & 7.06 & 25.00 & 0.00 \\
+\bottomrule
+\end{tabular}
+\end{table}
+
+\begin{figure}[H]
+\centering
+\includegraphics[width=0.85\textwidth]{q1_stratification.png}
+\caption{Mean class-proportion deviation for random and stratified sampling.}
+\label{fig:strat}
+\end{figure}
+
+Random deviation grows as partitions shrink, because one passenger changes the rate by 5 pp in a 20-passenger set but only by about 0.56 pp in a 179-passenger set. Stratification keeps the deviation near zero; what remains is rounding (179 $\times$ 0.384 = 68.7 must become 69 survivors). Stratification therefore removes base-rate noise from fold-to-fold score differences. It does not help, however, with grouped data (families), time-ordered data, or classes with fewer members than folds.
+
+\subsection{Fundamental classifiers (Q2)}
+
+\begin{table}[H]
+\centering
+\caption{Question 2: tuned classifiers. CV = repeated stratified 5-fold (mean); the remaining columns use OOF predictions on the 712 training passengers.}
+\label{tab:q2}
+\begin{tabular}{lcccccc}
+\toprule
+Model & CV macro-F1 & Accuracy & Macro-F1 & ROC-AUC & PR-AUC \\
+\midrule
+Dummy (majority) & 0.381 & 0.617 & 0.381 & -- & 0.383 \\
+Logistic regression & \textbf{0.808} & \textbf{0.817} & \textbf{0.806} & \textbf{0.861} & \textbf{0.840} \\
+Bernoulli Naive Bayes & 0.790 & 0.794 & 0.786 & 0.848 & 0.806 \\
+k-NN & 0.803 & 0.808 & 0.794 & 0.845 & 0.771 \\
+\bottomrule
+\end{tabular}
+\end{table}
+
+\begin{table}[H]
+\centering
+\caption{Per-class OOF precision, recall and F1, with confusion matrices (rows: true died / survived; columns: predicted died / survived).}
+\label{tab:q2-perclass}
+\begin{tabular}{lcccccccc}
+\toprule
+ & \multicolumn{3}{c}{Died} & \multicolumn{3}{c}{Survived} & \multicolumn{2}{c}{Confusion matrix} \\
+\cmidrule(lr){2-4}\cmidrule(lr){5-7}\cmidrule(lr){8-9}
+Model & Prec. & Rec. & F1 & Prec. & Rec. & F1 & Died & Survived \\
+\midrule
+Dummy & 0.617 & 1.000 & 0.763 & 0.000 & 0.000 & 0.000 & 439 / 0 & 273 / 0 \\
+LogReg & 0.846 & 0.861 & 0.853 & 0.770 & 0.747 & 0.758 & 378 / 61 & 69 / 204 \\
+Naive Bayes & 0.856 & 0.800 & 0.827 & 0.709 & 0.784 & 0.744 & 351 / 88 & 59 / 214 \\
+k-NN & 0.830 & 0.866 & 0.847 & 0.768 & 0.714 & 0.740 & 380 / 59 & 78 / 195 \\
+\bottomrule
+\end{tabular}
+\end{table}
+
+\paragraph{Representation.} The data mix continuous and categorical features. Gaussian Naive Bayes assumes normally distributed features, which does not hold (fare is very skewed, one-hot columns are 0/1), so age and fare were binned and every feature converted to 0/1 (44 binary columns) for Bernoulli Naive Bayes.
+
+\paragraph{Tuning.} For logistic regression, a very small $C$ (0.01) makes the model too simple (macro-F1 0.772 vs.\ 0.808 at $C = 1$); class weighting did not improve macro-F1 (0.801 vs.\ 0.808). For Naive Bayes, all 15 combinations scored 0.783--0.790, far less than the per-setting standard deviation (0.034--0.039): with rare categories grouped, smoothing hardly matters, and the independence assumption (who, sex and age overlap) limits the model. For k-NN, very few neighbours ($k = 3$, 0.793) or too many ($k = 35$, 0.765) are worse than $k = 5$ (0.803); distance weighting was worse for small $k$ (0.780 vs.\ 0.803 at $k = 5$) but slightly better for large $k$. Because the best setting was chosen with the same CV scores that are reported, these best scores are slightly optimistic.
+
+\paragraph{Most useful measure.} Accuracy is misleading here: the dummy model reaches 0.617 without finding a single survivor. Since no real decision makes one error type worse than the other, both classes should count equally, so \textbf{macro-F1} is the main measure, with ROC-AUC as a threshold-free second measure. Logistic regression is best on all measures, but the differences (macro-F1 0.786--0.806) are within the CV standard deviation. Naive Bayes predicts ``survived'' more often, trading precision (0.709 vs.\ 0.770) for recall (0.784 vs.\ 0.747).
+
+\subsection{Regression, complexity and regularization (Q3)}
+
+\begin{table}[H]
+\centering
+\caption{Question 3: CV results (repeated 5-fold, mean $\pm$ SD). MAE and RMSE in mpg.}
+\label{tab:q3-cv}
+\begin{tabular}{lccc}
+\toprule
+Model & MAE (mpg) & RMSE (mpg) & $R^2$ \\
+\midrule
+Dummy (mean) & $6.61 \pm 0.48$ & $7.86 \pm 0.56$ & $-0.040 \pm 0.053$ \\
+OLS & $2.64 \pm 0.21$ & $3.43 \pm 0.32$ & $0.800 \pm 0.031$ \\
+Ridge ($\alpha = 1$) & $2.63 \pm 0.22$ & $3.42 \pm 0.32$ & $0.801 \pm 0.031$ \\
+Lasso ($\alpha = 0.1$) & $2.58 \pm 0.23$ & $3.38 \pm 0.36$ & $0.806 \pm 0.030$ \\
+Decision tree (depth 5) & $2.58 \pm 0.20$ & $3.76 \pm 0.39$ & $0.759 \pm 0.045$ \\
+Random forest & $\mathbf{1.95 \pm 0.21}$ & $\mathbf{2.79 \pm 0.49}$ & $\mathbf{0.867 \pm 0.036}$ \\
+\bottomrule
+\end{tabular}
+\end{table}
+
+All linear models clearly beat the dummy baseline (RMSE 7.86 $\rightarrow$ about 3.4 mpg). A single tree has a similar MAE but a higher RMSE, meaning it makes some very large errors. The random forest is best; its advantage of about 0.6 mpg RMSE exceeds the fold-to-fold standard deviation and suggests that the relationship between mpg and the predictors is not linear. The dummy's $R^2$ is slightly negative because it predicts the training-fold mean, which differs from each validation fold's mean.
+
+\begin{figure}[H]
+\centering
+\includegraphics[width=\textwidth]{q3_complexity.png}
+\caption{Training vs.\ validation RMSE as model complexity grows (log scale on the left; shaded band: $\pm 1$ SD).}
+\label{fig:q3-complexity}
+\end{figure}
+
+\paragraph{Complexity and bias--variance.} For polynomial OLS (Figure~\ref{fig:q3-complexity}), training RMSE falls steadily (3.26, 2.44, 1.51, 0.00 mpg for degrees 1--4), while validation RMSE is lowest at degree 2 (3.05) and then explodes (6.68 at degree 3, about 70 at degree 4): with 714 features and about 254 training cars per fold, the degree-4 model passes through every training point. For the tree, depths 1--2 give high and similar errors (5.01 and 5.08 at depth 1), validation RMSE is lowest at depth 3 (3.56), and deeper trees drive training RMSE to almost 0 while validation RMSE rises to about 3.8. On the left of both curves the models are too simple (high bias, underfitting); on the right they also learn noise (high variance, overfitting), visible as a growing gap between the curves.
+
+\begin{table}[H]
+\centering
+\caption{Standardised coefficients (mpg per 1 SD). Zeros set by Lasso are in bold.}
+\label{tab:q3-coef}
+\begin{tabular}{lrrrr}
+\toprule
+Feature & OLS & Ridge ($\alpha=3.16$) & Lasso ($\alpha=0.1$) & Lasso ($\alpha=1$) \\
+\midrule
+cylinders & $-0.671$ & $-0.526$ & \textbf{0} & $-0.035$ \\
+displacement & $+2.215$ & $+1.349$ & \textbf{0} & $-0.012$ \\
+horsepower & $-0.406$ & $-0.447$ & \textbf{0} & \textbf{0} \\
+weight & $-5.696$ & $-5.065$ & $-4.874$ & $-4.806$ \\
+acceleration & $+0.262$ & $+0.143$ & $+0.070$ & \textbf{0} \\
+model\_year & $+2.920$ & $+2.848$ & $+2.786$ & $+2.050$ \\
+origin\_europe & $+1.084$ & $+0.953$ & \textbf{0} & \textbf{0} \\
+origin\_japan & $+0.971$ & $+0.954$ & \textbf{0} & \textbf{0} \\
+origin\_usa & $-2.055$ & $-1.906$ & $-2.114$ & \textbf{0} \\
+\bottomrule
+\end{tabular}
+\end{table}
+
+\begin{figure}[H]
+\centering
+\includegraphics[width=\textwidth]{q3_coef_paths.png}
+\caption{Ridge and Lasso coefficient paths; the dashed line marks the cross-validated $\alpha$. Thick lines: the four correlated predictors.}
+\label{fig:q3-paths}
+\end{figure}
+
+\paragraph{Regularization.} The best Ridge $\alpha$ was 3.16 (CV RMSE 3.42) and the best Lasso $\alpha$ 0.1 (3.38), only slightly better than OLS (3.43): the model has few features and is not strongly overfitting. Ridge shrinks all coefficients smoothly but never to exactly 0; Lasso sets five coefficients to 0 at its best $\alpha$, including cylinders, displacement and horsepower (Table~\ref{tab:q3-coef}, Figure~\ref{fig:q3-paths}). The correlated predictors explain the difference: in OLS, displacement even gets a positive coefficient (+2.22), as if a bigger engine improved fuel efficiency, although its correlation with mpg is $-0.80$. Ridge spreads the effect over the correlated predictors and reduces this coefficient (+1.35; it turns negative for larger $\alpha$), while Lasso keeps one representative, weight, and drops the other three.
+
+\subsection{Trees and ensembles (Q4)}
+
+\begin{table}[H]
+\centering
+\caption{Question 4: default settings (repeated stratified 5-fold, 15 folds).}
+\label{tab:q4-default}
+\begin{tabular}{lcccc}
+\toprule
+Model & Train macro-F1 & Val.\ macro-F1 & Val.\ SD & Val.\ accuracy \\
+\midrule
+Decision tree & 0.987 & 0.758 & 0.032 & 0.770 \\
+Random forest & 0.987 & 0.795 & 0.028 & 0.809 \\
+AdaBoost & 0.812 & 0.802 & 0.024 & 0.812 \\
+Gradient boosting & 0.913 & 0.807 & 0.028 & 0.822 \\
+LogReg (Q2 reference) & 0.823 & 0.806 & 0.030 & 0.817 \\
+\bottomrule
+\end{tabular}
+\end{table}
+
+The default tree grows until every leaf is pure and almost memorises the training data (0.987 vs.\ 0.758). The forest has the same training score but a much better validation score, because averaging many trees cancels part of the overfitting.
+
+\paragraph{Single tree.} The best entropy tree (depth 3, min\_samples\_leaf 10, ccp\_alpha 0.005) reached 0.805, the best Gini tree 0.797; the difference is far below the SD (0.033), and \code{log\_loss} is identical to entropy in scikit-learn. Depth has the clearest effect (depth 2: 0.750; depth 3: 0.805; deeper trees raise only the training score); min\_samples\_leaf and ccp\_alpha change the score by less than 0.01.
+
+\begin{figure}[H]
+\centering
+\includegraphics[width=\textwidth]{q4_tree.png}
+\caption{Depth-3 decision tree fitted on the training set.}
+\label{fig:q4-tree}
+\end{figure}
+
+Three decision paths of Figure~\ref{fig:q4-tree}:
+\begin{enumerate}
+  \item IF not an adult man AND not in third class AND fare $> 28.86$ $\Rightarrow$ \textbf{survived} (87 of 88). Women and children in first and second class almost all survived.
+  \item IF not an adult man AND in third class AND fare $> 23.35$ $\Rightarrow$ \textbf{died} (31 of 35). A high third-class fare usually means a large family on one ticket; large third-class families rarely survived. With a lower fare the same group survived only 59\% of the time.
+  \item IF an adult man AND deck unknown AND fare $\le 54.25$ $\Rightarrow$ \textbf{died} (304 of 337). This leaf holds 47\% of the training passengers: men without a recorded cabin, mostly in second or third class.
+\end{enumerate}
+
+\begin{figure}[H]
+\centering
+\includegraphics[width=\textwidth]{q4_rf_curves.png}
+\caption{Random forest: training and validation macro-F1 against the number of trees, maximum depth and features per split.}
+\label{fig:q4-rf}
+\end{figure}
+
+\begin{table}[H]
+\centering
+\caption{Tree correlation in a 200-tree forest (one held-out validation fold).}
+\label{tab:q4-corr}
+\begin{tabular}{lccc}
+\toprule
+max\_features & Mean tree correlation & Single-tree macro-F1 & Forest macro-F1 \\
+\midrule
+1 & 0.577 & 0.746 & 0.828 \\
+3 & 0.594 & 0.749 & 0.828 \\
+sqrt ($\approx$5) & 0.611 & 0.756 & 0.828 \\
+8 & 0.608 & 0.760 & 0.828 \\
+None (pure bagging) & 0.623 & 0.764 & 0.834 \\
+\bottomrule
+\end{tabular}
+\end{table}
+
+\paragraph{Random forest.} One tree reaches 0.744; validation rises quickly up to about 25 trees (0.791) and then stays flat (0.795 with 300); adding trees never hurts. Validation is best at medium depths (0.806--0.809 at depth 4--10) and drops slightly for fully grown trees (0.795). With fewer features per split, the trees are less correlated (0.58 vs.\ 0.62) but individually weaker (0.746 vs.\ 0.764); in every case the forest is much better than its average tree. For $B$ trees with variance $\sigma^2$ and pairwise correlation $\rho$, the variance of their average is
+\begin{equation}
+  \rho\sigma^2 + \frac{1-\rho}{B}\sigma^2 .
+\end{equation}
+Bagging and random feature selection lower $\rho$; the second term vanishes as $B$ grows, which is why gains stop after about 25 trees.
+
+\begin{figure}[H]
+\centering
+\includegraphics[width=\textwidth]{q4_boosting.png}
+\caption{Boosting: validation (solid) and training (dotted) macro-F1 against the number of estimators for four learning rates.}
+\label{fig:q4-boost}
+\end{figure}
+
+\paragraph{Boosting.} AdaBoost with stumps improves slowly; with learning rate 1.0 it reaches 0.813 after 200 stumps, and its training score stays close to validation (0.826). Gradient boosting depends strongly on the learning rate (Figure~\ref{fig:q4-boost}): at 0.01 the first 20 trees change no prediction and about 500 are needed (0.808); at 0.5--1.0 it peaks after 5--20 trees, after which training approaches 0.99 and validation falls to about 0.78. In boosting each new tree corrects the errors of the previous ones, which mainly reduces bias but can fit noise if continued; in a forest the trees are independent and averaged, which mainly reduces variance, so the number of estimators must be tuned only for boosting.
+
+\begin{table}[H]
+\centering
+\caption{Question 4: tuned models (15 CV folds). Times are illustrative and vary between runs and computers.}
+\label{tab:q4-final}
+\begin{tabular}{lccccc}
+\toprule
+Model & Macro-F1 & SD & Accuracy & Training (ms) & Inference (ms / 1000) \\
+\midrule
+Decision tree & 0.805 & 0.033 & 0.818 & $\approx$10 & $\approx$6 \\
+Random forest & 0.811 & 0.030 & 0.826 & $\approx$250 & $\approx$38 \\
+AdaBoost & \textbf{0.813} & 0.024 & 0.823 & $\approx$200 & $\approx$31 \\
+Gradient boosting & 0.808 & 0.033 & 0.824 & $\approx$350 & $\approx$12 \\
+Logistic regression & 0.806 & 0.030 & 0.817 & $\approx$13 & $\approx$7 \\
+\bottomrule
+\end{tabular}
+\end{table}
+
+After tuning, all five models are within 0.008 macro-F1, much less than the SD (0.024--0.033). The depth-3 tree loses less than 0.01 to the best ensemble, trains more than ten times faster and can be explained in a few rules; for this dataset, interpretability costs almost nothing in predictive power.
+
+\subsection{Comparison of the final candidates (Q5)}
+
+\begin{table}[H]
+\centering
+\caption{Question 5: frozen candidates, repeated stratified 5-fold CV (25 folds).}
+\label{tab:q5-cv}
+\begin{tabular}{lcccccc}
+\toprule
+Model & Mean & SD & Min & Max & Accuracy & ROC-AUC \\
+\midrule
+Logistic regression & 0.808 & 0.038 & 0.741 & 0.895 & 0.820 & 0.863 \\
+Bernoulli Naive Bayes & 0.790 & 0.037 & 0.724 & 0.888 & 0.798 & 0.851 \\
+Decision tree & 0.807 & 0.040 & 0.727 & 0.879 & 0.820 & 0.863 \\
+Random forest & 0.808 & 0.035 & 0.741 & 0.895 & 0.822 & 0.866 \\
+AdaBoost & 0.809 & 0.038 & 0.733 & 0.888 & 0.819 & 0.865 \\
+Dummy & 0.381 & 0.001 & 0.380 & 0.383 & 0.617 & 0.500 \\
+\bottomrule
+\end{tabular}
+\end{table}
+
+\begin{figure}[H]
+\centering
+\includegraphics[width=0.85\textwidth]{q5_cv_boxplot.png}
+\caption{Macro-F1 of each candidate in the 25 CV folds.}
+\label{fig:q5-box}
+\end{figure}
+
+Four candidates are practically tied (0.807--0.809). The variation across folds (SD 0.035--0.040, range roughly 0.73--0.89) is much larger than the differences between models, so the mean CV score alone cannot separate them.
+
+% =====================================================================
+\section{Error analysis, robustness, uncertainty, and limitations}
+\label{sec:uncertainty}
+% =====================================================================
+
+\subsection{Class imbalance and hidden failures (Q2)}
+
+With \code{class\_weight="balanced"} (same $C$ and folds), survivor recall rose from 0.747 to 0.802 but died recall fell from 0.861 to 0.818; accuracy (0.817 $\rightarrow$ 0.812) and macro-F1 (0.806 $\rightarrow$ 0.804) barely changed. The weights did not improve the model; they moved errors from one class to the other.
+
+\begin{table}[H]
+\centering
+\caption{Share of correct OOF predictions by sex and true class (logistic regression).}
+\label{tab:q2-groups}
+\begin{tabular}{llrcc}
+\toprule
+Sex & True class & $n$ & No weights & Balanced \\
+\midrule
+female & died & 65 & 0.354 & 0.200 \\
+female & survived & 188 & 0.957 & 0.973 \\
+male & died & 374 & 0.949 & 0.925 \\
+male & survived & 85 & 0.282 & 0.424 \\
+\bottomrule
+\end{tabular}
+\end{table}
+
+Overall accuracy is about 82\%, but the model is right for only 28\% of male survivors and 35\% of female non-survivors (Table~\ref{tab:q2-groups}). The model has mostly learned ``women survive, men die''; passengers who break this rule are almost always misclassified, and aggregate accuracy conceals this.
+
+\subsection{Classification error analysis (Q2)}
+
+Logistic regression misclassified 130 of 712 OOF passengers; 103 of them fall into two groups (Table~\ref{tab:q2-errors}).
+
+\begin{table}[H]
+\centering
+\caption{Profile of OOF errors by sex and true class.}
+\label{tab:q2-errors}
+\begin{tabular}{llrrrrrr}
+\toprule
+Sex & True & $n$ & 1st cl. & 2nd cl. & 3rd cl. & Deck missing & Median $p$(survive) \\
+\midrule
+female & died & 42 & 2 & 5 & 35 & 38 & 0.68 \\
+female & survived & 8 & 0 & 1 & 7 & 8 & 0.36 \\
+male & died & 19 & 17 & 1 & 1 & 3 & 0.58 \\
+male & survived & 61 & 21 & 6 & 34 & 42 & 0.13 \\
+\bottomrule
+\end{tabular}
+\end{table}
+
+\begin{enumerate}
+  \item \textbf{Male survivors predicted as died (61).} Mostly adult men (58), often in third class and without a known deck; the model is very confident (median 0.13). What saved them (for example, access to a lifeboat) is not in the features.
+  \item \textbf{Female non-survivors predicted as survived (42).} 35 travelled in third class. In the training set, 58 of the 65 women who died were in third class, and only half of the third-class women survived (58 of 116). Logistic regression adds the effects of sex and class separately and cannot learn that the combination is different.
+  \item \textbf{First-class men predicted as survived (19, 17 in first class).} The model trusts the positive effect of first class and high fares too much for men.
+\end{enumerate}
+
+Improvements that do not require the test labels: an interaction feature sex $\times$ ticket\_class; family size (siblings\_spouses + parents\_children + 1); a decision threshold chosen by CV instead of 0.5; and a non-linear model that can learn feature combinations.
+
+\subsection{Regression residual analysis (Q3)}
+
+\begin{table}[H]
+\centering
+\caption{OOF regression metrics on the 318 training cars (MAE and RMSE in mpg).}
+\label{tab:q3-oof}
+\begin{tabular}{lccc}
+\toprule
+Model & MAE & RMSE & $R^2$ \\
+\midrule
+Dummy & 6.60 & 7.87 & $-0.011$ \\
+OLS & 2.63 & 3.41 & 0.810 \\
+Ridge (tuned) & 2.60 & 3.41 & 0.810 \\
+Lasso (tuned) & 2.58 & 3.40 & 0.811 \\
+Random forest & \textbf{1.93} & \textbf{2.76} & \textbf{0.876} \\
+\bottomrule
+\end{tabular}
+\end{table}
+
+\begin{figure}[H]
+\centering
+\includegraphics[width=0.92\textwidth]{q3_residuals.png}
+\caption{Predicted vs.\ actual mpg (top) and residuals vs.\ predictions (bottom) for Ridge and the random forest.}
+\label{fig:q3-resid}
+\end{figure}
+
+The random forest predicts mpg with a typical error of about 2 mpg and explains about 88\% of its variation. For Ridge, the residuals show two patterns (Figure~\ref{fig:q3-resid}): a \emph{U-shape} (mean residual +1.47 in the lowest and +2.22 in the highest prediction band, negative in between), showing that a straight line does not fit a curved relationship; and a \emph{funnel} (residual SD from 1.9 to 4.0 mpg), showing larger errors for economical cars.
+
+\begin{table}[H]
+\centering
+\caption{Largest Ridge validation residuals (actual $-$ predicted, mpg).}
+\label{tab:q3-big}
+\begin{tabular}{llrrr}
+\toprule
+Car & Year, origin & Actual & Predicted & Residual \\
+\midrule
+mazda glc & 1980, Japan & 46.6 & 33.0 & $+13.6$ \\
+vw dasher (diesel) & 1980, Europe & 43.4 & 31.6 & $+11.8$ \\
+oldsmobile cutlass ciera (diesel) & 1982, USA & 38.0 & 27.1 & $+10.9$ \\
+honda civic 1500 gl & 1980, Japan & 44.6 & 34.4 & $+10.2$ \\
+maxda rx3 & 1973, Japan & 18.0 & 28.0 & $-10.0$ \\
+volkswagen rabbit custom diesel & 1978, Europe & 43.1 & 33.1 & $+10.0$ \\
+\bottomrule
+\end{tabular}
+\end{table}
+
+Most large residuals are very economical small cars from around 1980 that the model underestimated; three are diesels, and the data have no fuel-type column. The only large overestimate is the Mazda RX3, a small, light car with a fuel-hungry rotary engine; its name is misspelled ``maxda'' in the data. These patterns suggest a transformed target (log(mpg) or gallons per 100 miles), polynomial terms or a non-linear model, and a fuel-type feature extracted from the car name.
+
+\subsection{Feature importance pitfalls (Q4)}
+
+\begin{figure}[H]
+\centering
+\includegraphics[width=\textwidth]{q4_importance.png}
+\caption{Built-in (impurity) vs.\ permutation importance on a held-out validation fold, scaled to a maximum of 1.}
+\label{fig:q4-imp}
+\end{figure}
+
+Both measures agree that \code{who} is the most important feature, but they disagree on continuous features: fare, age and deck get high built-in importance in the random forest (0.08--0.17) but almost no permutation importance (0.00--0.02). Two misleading cases:
+\begin{enumerate}
+  \item \textbf{Many possible split points.} A column of pure random noise was ranked 2nd by built-in importance (0.156) but had negative permutation importance ($-0.012$). Impurity importance is computed on training data and rewards continuous features whose many thresholds reduce impurity by chance.
+  \item \textbf{Correlated features.} Gradient boosting used \code{who} (built-in 0.51) and almost ignored \code{sex} (0.005), although both carry the same information. Permutation importance has the opposite problem: when one is shuffled, the model still gets the information from the other, so both can look unimportant.
+\end{enumerate}
+Feature importance describes what the model relies on, not what causes survival.
+
+\subsection{Robustness to missing values (Q5)}
+
+All models were trained on clean data and evaluated on the same corrupted validation passengers, with 0--50\% of all feature values removed at random (five masks per severity).
+
+\begin{table}[H]
+\centering
+\caption{OOF macro-F1 under increasing missingness at prediction time (mean of 5 masks).}
+\label{tab:q5-robust}
+\begin{tabular}{lcccccc}
+\toprule
+Model & 0\% & 10\% & 20\% & 30\% & 50\% & Drop 0$\rightarrow$30\% \\
+\midrule
+Logistic regression & 0.806 & 0.783 & 0.758 & 0.726 & 0.664 & 0.080 \\
+Bernoulli Naive Bayes & 0.786 & 0.781 & 0.773 & 0.765 & 0.716 & \textbf{0.021} \\
+Decision tree & 0.807 & 0.742 & 0.706 & 0.663 & 0.579 & 0.144 \\
+Random forest & 0.809 & 0.780 & 0.769 & 0.742 & 0.683 & 0.066 \\
+AdaBoost & 0.812 & 0.766 & 0.727 & 0.691 & 0.621 & 0.121 \\
+\bottomrule
+\end{tabular}
+\end{table}
+
+\begin{figure}[H]
+\centering
+\includegraphics[width=0.85\textwidth]{q5_robustness.png}
+\caption{Macro-F1 against the share of missing feature values (mean $\pm$ SD over 5 masks).}
+\label{fig:q5-robust}
+\end{figure}
+
+The ranking changes: on clean data Naive Bayes is the weakest model, but with 30--50\% missing values it is the strongest. The depth-3 tree, whose first and most important split uses a single column, degrades fastest; models that spread their decision over many features degrade more slowly.
+
+\subsection{Uncertainty in model differences}
+
+\paragraph{Paired bootstrap (Q5).} The sampling unit is one passenger; each of 10{,}000 resamples draws 712 training passengers with replacement and scores both models on the same OOF predictions.
+
+\begin{table}[H]
+\centering
+\caption{Paired bootstrap of the macro-F1 difference (10{,}000 resamples).}
+\label{tab:q5-boot}
+\begin{tabular}{llcccc}
+\toprule
+Model A & Model B & Difference & 95\% CI & Share A $>$ B \\
+\midrule
+AdaBoost & Random forest & 0.003 & $[-0.022,\ 0.028]$ & 58\% \\
+AdaBoost & Logistic regression & 0.006 & $[-0.013,\ 0.025]$ & 72\% \\
+Logistic regression & Decision tree & $-0.001$ & $[-0.024,\ 0.021]$ & 47\% \\
+\bottomrule
+\end{tabular}
+\end{table}
+
+\begin{figure}[H]
+\centering
+\includegraphics[width=0.7\textwidth]{q5_bootstrap.png}
+\caption{Bootstrap distribution of the AdaBoost $-$ random forest difference (dashed: 95\% CI).}
+\label{fig:q5-boot}
+\end{figure}
+
+All intervals contain 0, so no model can be claimed to be better; the true differences are probably within about $\pm 0.03$. The intervals do \emph{not} prove that the models are equal. They also ignore variation from retraining and fold assignment, treat family members as independent (which makes them too narrow), and the compared models were chosen because they scored highest.
+
+\paragraph{Hidden groups and duplicates (Q1).} Proxy family groups (same fare, class and port; 242 groups, 606 passengers in groups of two or more) were kept together with \code{GroupKFold}: gradient boosting dropped from 0.884 to 0.863 ROC-AUC, logistic regression only from 0.863 to 0.860. The flexible model had partly memorised families. In addition, 37 of the 179 test passengers (21\%) have an exact feature twin in the training set.
+
+\subsection{Failure modes and limitations}
+
+Three failure modes can invalidate results even when the code runs without errors: \textbf{target leakage through a feature} (Table~\ref{tab:leakage}); \textbf{hidden groups} (family members on both sides of a split); and \textbf{a small test set that gives false precision} (test CIs about $\pm 0.06$ wide). Further limitations of this study:
+\begin{enumerate}
+  \item \textbf{Small data.} Differences of 0.01--0.02 between models cannot be trusted.
+  \item \textbf{Optimistic tuning.} Hyperparameters were chosen and reported with the same CV, without nested CV.
+  \item \textbf{Representativeness.} 891 of 1,309 passengers in \code{titanic3}, of about 2,224 people aboard including crew; several columns are derived.
+  \item \textbf{Narrow robustness test.} Only values missing completely at random were simulated.
+  \item \textbf{Subjective choices.} Interpretability and simplicity ratings and the selection weights are judgements.
+  \item \textbf{Earlier test-set use.} In Question 1, two pipelines (logistic regression and histogram gradient boosting) were scored once on the test set to illustrate test-set uncertainty. No later decision used these scores, but the test set was not strictly untouched before the final evaluation in Section~\ref{sec:final}.
+\end{enumerate}
+
+% =====================================================================
+\section{Final model-selection rationale and test-set evaluation}
+\label{sec:final}
+% =====================================================================
+
+The five candidates, their hyperparameters (from Questions 2 and 4), the preprocessing and the selection rule (highest weighted score) were frozen before the final evaluation.
+
+\begin{table}[H]
+\centering
+\caption{Multi-criteria scores (0--1, higher is better) and weighted total.}
+\label{tab:q5-mcda}
+\begin{tabular}{lcccccccc}
+\toprule
+Model & Perf. & Stab. & Robust. & Interp. & Train & Infer. & Simpl. & \textbf{Total} \\
+Weight & 0.30 & 0.10 & 0.20 & 0.15 & 0.05 & 0.05 & 0.15 & \\
+\midrule
+Logistic regression & 0.996 & 0.905 & 0.899 & 0.8 & 1.0 & 1.0 & 1.0 & \textbf{0.939} \\
+Decision tree & 0.994 & 0.862 & 0.733 & 1.0 & 1.0 & 1.0 & 1.0 & 0.931 \\
+Bernoulli Naive Bayes & 0.954 & 0.935 & 1.000 & 0.6 & 1.0 & 1.0 & 0.6 & 0.860 \\
+Random forest & 0.997 & 1.000 & 0.941 & 0.4 & 0.5 & 0.5 & 0.8 & 0.817 \\
+AdaBoost & 1.000 & 0.924 & 0.807 & 0.4 & 0.5 & 0.5 & 0.8 & 0.784 \\
+\bottomrule
+\end{tabular}
+\end{table}
+
+\paragraph{Criteria and weights.} Performance (CV macro-F1) and robustness (macro-F1 at 30\% missing) are scored relative to the dummy baseline, so that tiny differences between good models stay tiny; stability is the lowest SD divided by each model's SD; interpretability and simplicity are ratings from 1 to 5 fixed before the table was computed; cost is scored in two tiers (1.0 if less than three times slower than the fastest model, otherwise 0.5), because all models train in well under a second and exact timings change between runs. Performance gets the largest weight (0.30) because a model that predicts badly is useless; robustness gets 0.20 because real records are often incomplete; interpretability and simplicity get 0.15 each because the goal of a historical dataset is understanding; stability gets 0.10; and cost only 0.05 each.
+
+\paragraph{Result and sensitivity.} Logistic regression has the highest weighted score (0.939), just ahead of the decision tree (0.931). Both predict equally well and are equally cheap and simple; logistic regression is more robust to missing values (0.726 vs.\ 0.663 at 30\%) and more stable, while the tree is more interpretable. Setting any single weight to 0 or doubling it keeps logistic regression first in 12 of 14 cases; it switches to the tree only when robustness is removed or interpretability is doubled. With performance alone, AdaBoost wins by 0.003, far inside the CV noise. Across 10{,}000 random weightings, logistic regression wins 49\%, the tree 44\% and Naive Bayes 7\%. The decision tree is therefore an almost equally defensible choice if interpretability matters most.
+
+\begin{table}[H]
+\centering
+\caption{One final evaluation on the 179 test passengers. The selected model is in bold.}
+\label{tab:q5-test}
+\small
+\begin{tabular}{lcccccc}
+\toprule
+Model & Macro-F1 & 95\% CI & Acc. & Rec.\ died & Rec.\ surv. & ROC-AUC \\
+\midrule
+\textbf{Logistic regression} & \textbf{0.793} & \textbf{0.727--0.854} & \textbf{0.810} & \textbf{0.891} & \textbf{0.681} & \textbf{0.859} \\
+Bernoulli Naive Bayes & 0.731 & 0.664--0.793 & 0.737 & 0.727 & 0.754 & 0.828 \\
+Decision tree & 0.813 & 0.751--0.870 & 0.827 & 0.891 & 0.725 & 0.852 \\
+Random forest & 0.797 & 0.735--0.858 & 0.816 & 0.909 & 0.667 & 0.856 \\
+AdaBoost & 0.791 & 0.729--0.850 & 0.799 & 0.809 & 0.783 & 0.843 \\
+\bottomrule
+\end{tabular}
+\end{table}
+
+The selected logistic regression reached a test macro-F1 of 0.793 (95\% bootstrap CI 0.727--0.854), close to its CV estimate (0.808), with accuracy 0.810 and ROC-AUC 0.859. It identified 89\% of the passengers who died (98 of 110) and 68\% of those who survived (47 of 69). The decision tree scored higher on the test set (0.813), but the two intervals overlap almost completely; switching now would let the test result influence the choice and make the reported score optimistic, so the selection is kept.
+
+
+\section{LLM usage disclosure}
+
+
+This project was completed with help from Claude (Anthropic), used through a chat interface. Its contributions were:
+
+
+\begin{itemize}
+  \item \textbf{Dataset choice:} suggested candidate datasets and their known data-quality issues; the final choices were made by me.
+  \item \textbf{Code:} For Question 2 it provided a skeleton with blanks; I filled some of them and asked it to fill the rest. For Questions 1, 3, 4 and 5 it wrote the complete code, which I ran and checked. I had 5 separate notebooks for each question, and it merged them.
+  \item \textbf{Explanations:} Explained the concepts used (for example stratification, cross-validation, pipelines, regularization, bootstrap) when I asked.
+  \item \textbf{Interpretation text:} The interpretations were drafted by me in response to guided questions; they were subsequently revised based on the feedback received, and finally reviewed and edited by me once more.
+  
+  \item \textbf{Checking:} Found inconsistent numbers, parts of answers that were missing, and a methodological problem (timing noise deciding the Question 5 selection), and proposed the two-tier cost score used in Section~\ref{sec:final}.
+  \item \textbf{This report:} It converted the report to LaTeX format.
+\end{itemize}
+I ran the notebooks, checked that the numbers in this report match the notebook outputs, and take responsibility for its content.
+
+% =====================================================================
+\section{References and reproducibility appendix}
+% =====================================================================
+
+\subsection*{References}
+\begin{enumerate}[label={[\arabic*]}]
+  \item Vanderbilt University Department of Biostatistics. \emph{titanic3} dataset, compiled by T.~Cason from Encyclopedia Titanica. \url{https://hbiostat.org/data/}
+  \item Kaggle. \emph{Titanic: Machine Learning from Disaster}. \url{https://www.kaggle.com/c/titanic}
+  \item R.~Quinlan. Combining instance-based and model-based learning. \emph{Proc.\ ICML}, 1993. Auto MPG data: UCI Machine Learning Repository, \url{https://archive.ics.uci.edu/dataset/9/auto+mpg}
+  \item M.~Waskom. seaborn: statistical data visualization. \emph{Journal of Open Source Software}, 6(60), 3021, 2021. Data: \url{https://github.com/mwaskom/seaborn-data}
+  \item F.~Pedregosa et al. Scikit-learn: Machine learning in Python. \emph{Journal of Machine Learning Research}, 12:2825--2830, 2011.
+  \item L.~Breiman. Random forests. \emph{Machine Learning}, 45(1):5--32, 2001.
+  \item Y.~Freund and R.~E.~Schapire. A decision-theoretic generalization of on-line learning and an application to boosting. \emph{Journal of Computer and System Sciences}, 55(1):119--139, 1997.
+  \item J.~H.~Friedman. Greedy function approximation: a gradient boosting machine. \emph{Annals of Statistics}, 29(5):1189--1232, 2001.
+  \item A.~E.~Hoerl and R.~W.~Kennard. Ridge regression: biased estimation for nonorthogonal problems. \emph{Technometrics}, 12(1):55--67, 1970.
+  \item R.~Tibshirani. Regression shrinkage and selection via the lasso. \emph{Journal of the Royal Statistical Society B}, 58(1):267--288, 1996.
+  \item B.~Efron and R.~J.~Tibshirani. \emph{An Introduction to the Bootstrap}. Chapman \& Hall, 1993.
+\end{enumerate}
+
+\subsection*{Reproducibility}
+
+\paragraph{Repository.} All code, data, saved outputs and the report are available at
+\url{https://github.com/sevvalnaz0/CENG463-midterm} 
+
+\paragraph{Files.} \code{CENG463\_midterm.ipynb} (all five questions), \code{titanic.csv}, \code{mpg.csv},
+\code{requirements.txt} and \code{README.md}. If the CSV files are not in the notebook folder, the notebook
+downloads them from \url{https://github.com/mwaskom/seaborn-data}. Running the notebook saves every figure
+as PNG in \code{results/figures/}, every result table as CSV in \code{results/tables/}, and the hardware and
+software summary in \code{results/environment.txt}.
+
+\paragraph{Environment and commands.} Install the library versions used in this study, then run the whole notebook from the command line:
+\begin{lstlisting}
+pip install scikit-learn==1.6.1 pandas==2.2.3 numpy==2.1.3 \
+            matplotlib==3.10.0 jupyter
+jupyter nbconvert --to notebook --execute --inplace \
+            CENG463_midterm.ipynb
+\end{lstlisting}
+
+\paragraph{Configuration.} Seed 42 everywhere; Titanic split 80/20 stratified on the target; Auto MPG split 80/20 stratified on mpg quintiles. Frozen final candidates:
+\begin{itemize}
+  \item Logistic regression: $C = 1$, no class weights, \code{max\_iter=2000}.
+  \item Bernoulli Naive Bayes: $\alpha = 2$, 3 quantile bins for age and fare.
+  \item Decision tree: entropy, max\_depth 3, min\_samples\_leaf 10, ccp\_alpha 0.005.
+  \item Random forest: 300 trees, max\_depth 10.
+  \item AdaBoost: 200 stumps, learning rate 1.0.
+\end{itemize}
+Training and inference times depend on the computer and change slightly between runs. With the stated versions and seed, all other numbers are reproduced; other library versions can change some Naive Bayes results slightly.
+
+\end{document}
